@@ -1,0 +1,10 @@
+# local build products and test artifacts — never commit
+ops/bindloopback/bindloopback.dylib
+test-bindloopback/bltest
+test-bindloopback/results/
+test-ops/results/
+test-proxy/results/
+test-collect/results/
+__pycache__/
+*.pyc
+.DS_Store

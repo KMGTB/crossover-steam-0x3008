@@ -1,0 +1,72 @@
+#!/bin/sh
+# CrossOver Steam 0x3008 workaround - bottle-local wineserver wrapper.
+# Installed by ops/install-bottle-fix.sh (this repository).
+#
+# Runs the stock CrossOver wineserver (saved beside this script as
+# wineserver.real) with the loopback-prebind interposer inserted, so that
+# unbound loopback TCP sockets get their ephemeral port before connect().
+#
+# Scope: all eligible loopback SOCK_STREAM connections of THIS bottle's
+# wineserver (not only Steam's connections, and no other process).  The
+# CrossOver.app is untouched.
+#
+# Detailed logging is OFF by default.  Short-term opt-in:
+#   CXFIX_LOG=1 <how you launch Steam>
+#     -> interposer log $here/bindfix.log + wrapper invocation log
+#        $here/wrapper-invocations.log
+#   CX_BINDFIX_LOG=/abs/path.log
+#     -> explicit interposer log path (still honored; also enables the
+#        invocation log)
+# Logs contain destination addresses (including skipped non-loopback ones),
+# so treat them as sensitive: enable only briefly and delete them afterwards.
+# Size cap for both logs: CX_BINDFIX_LOG_MAX_BYTES (default 1048576).
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 127
+
+lib="$here/bindloopback.dylib"
+real="$here/wineserver.real"
+
+# Diagnostics are opt-in: CXFIX_LOG truthy (e.g. 1), or an explicit
+# CX_BINDFIX_LOG in the environment.  Both knobs turn on the invocation log.
+log_optin=0
+case "${CXFIX_LOG:-}" in
+    ''|0) ;;
+    *) log_optin=1 ;;
+esac
+if [ -n "${CX_BINDFIX_LOG:-}" ]; then log_optin=1; fi
+
+# Positive decimal byte cap; unset/invalid/0 -> 1048576 (same rule as the dylib).
+cap="${CX_BINDFIX_LOG_MAX_BYTES:-1048576}"
+case "$cap" in
+    ''|*[!0-9]*) cap=1048576 ;;
+esac
+[ "$cap" -gt 0 ] 2>/dev/null || cap=1048576
+
+if [ "$log_optin" = 1 ]; then
+    # Tiny invocation trail with the same size cap as the interposer log.
+    # One whole line only; no partial line is appended at the cap.
+    inv="$here/wrapper-invocations.log"
+    size=0
+    if [ -f "$inv" ]; then size=$(wc -c < "$inv" 2>/dev/null | tr -d ' '); fi
+    case "$size" in ''|*[!0-9]*) size=0 ;; esac
+    line="$(date '+%Y-%m-%d %H:%M:%S') args=$*"
+    n=$(printf '%s\n' "$line" | wc -c | tr -d ' ')
+    case "$n" in ''|*[!0-9]*) n=0 ;; esac
+    if [ "$size" -lt "$cap" ] && [ $((size + n)) -le "$cap" ]; then
+        printf '%s\n' "$line" >> "$inv" 2>/dev/null || true
+    fi
+fi
+
+if [ -f "$lib" ]; then
+    case ":${DYLD_INSERT_LIBRARIES:-}:" in
+        *":$lib:"*) ;;
+        *) DYLD_INSERT_LIBRARIES="$lib${DYLD_INSERT_LIBRARIES:+:$DYLD_INSERT_LIBRARIES}" ;;
+    esac
+    export DYLD_INSERT_LIBRARIES
+    if [ "$log_optin" = 1 ] && [ -z "${CX_BINDFIX_LOG:-}" ]; then
+        CX_BINDFIX_LOG="$here/bindfix.log"
+        export CX_BINDFIX_LOG
+    fi
+fi
+
+exec "$real" "$@"

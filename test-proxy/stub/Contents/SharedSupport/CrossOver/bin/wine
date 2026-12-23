@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+# Stub CrossOver wine for test-proxy/run-tests.sh.
+#
+# It implements just enough of the real CrossOver `wine --bottle NAME --no-update`
+# surface that ops/set-wine-proxy.sh and ops/unset-wine-proxy.sh exercise:
+#
+#   wine --bottle NAME --no-update reg add KEY /v NAME /t TYPE /d DATA /f
+#   wine --bottle NAME --no-update reg delete KEY /v NAME /f
+#   wine --bottle NAME --no-update reg import FILE.reg
+#   wine --bottle NAME --no-update reg query KEY [/v NAME]
+#   wine --bottle NAME --no-update cmd /c echo %WINEPREFIX%
+#
+# Bottle selection emulates CXBottle.pm find_bottle(): CX_BOTTLE_PATH (colon
+# separated) is searched for <dir>/<bottle>/system.reg.  When CX_BOTTLE_PATH
+# is not set the stub falls back to STUB_DEFAULT_BOTTLE_PATH (another, decoy
+# bottle directory), so a script that forgets to export CX_BOTTLE_PATH would
+# hit the decoy -- exactly what the tests check for.
+#
+# The registry edits are line-targeted on the bottle's user.reg: only the
+# named value line(s) are inserted/replaced/deleted; every other byte of the
+# file (other keys, comments, order, CRLF/LF) is preserved.  Wine's real
+# registry is an in-memory hive flushed lazily; the stub writes user.reg
+# immediately (the scripts poll user.reg for the change).
+#
+# Test-only environment knobs:
+#   STUB_WINE_LOG          append one JSON object per invocation
+#   STUB_WINE_COUNTER      file holding the 1-based invocation sequence number
+#   STUB_WINE_FAIL_AT      comma separated invocation numbers that exit 1
+#   STUB_WINE_DROP_VALUE   reg add for this value name exits 0 but writes nothing
+#                          (simulates a silently failed write / readback mismatch)
+#   STUB_WINE_FAKE_PREFIX / STUB_WINE_FAKE_PREFIX_AT  make the WINEPREFIX probe
+#                          report a wrong prefix (only at that invocation number)
+#   STUB_DEFAULT_BOTTLE_PATH  fallback bottle dir when CX_BOTTLE_PATH is unset
+import json
+import os
+import re
+import sys
+import tempfile
+import time
+
+
+class StubError(Exception):
+    pass
+
+
+class InjectedFailure(StubError):
+    pass
+
+
+def _unescape(s):
+    out = []
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s):
+            out.append(s[i + 1])
+            i += 2
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def _escape(s):
+    return s.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _read(path):
+    with open(path, "r", encoding="utf-8", errors="surrogateescape", newline="") as f:
+        return f.read()
+
+
+def _write(path, text):
+    d = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".stub-user-reg.", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _sections(lines):
+    starts = []
+    for i, ln in enumerate(lines):
+        s = ln.rstrip("\r\n")
+        if s.startswith("[") and "]" in s:
+            j = s.rfind("]")
+            starts.append((i, _unescape(s[1:j]).lower()))
+    out = []
+    for k, (i, key) in enumerate(starts):
+        end = starts[k + 1][0] if k + 1 < len(starts) else len(lines)
+        out.append((i, end, key))
+    return out
+
+
+def _value_blocks(lines, start, end):
+    blocks = []
+    i = start + 1
+    while i < end:
+        s = lines[i].rstrip("\r\n")
+        if s.startswith('"'):
+            m = re.match(r'^"((?:[^"\\]|\\.)*)"=(.*)$', s)
+            if m:
+                name = _unescape(m.group(1))
+                data = m.group(2)
+                j = i
+                while data.endswith("\\") and j + 1 < end:
+                    data = data[:-1] + lines[j + 1].rstrip("\r\n").lstrip()
+                    j += 1
+                blocks.append({"name": name, "i": i, "j": j, "data": data})
+                i = j + 1
+                continue
+        i += 1
+    return blocks
+
+
+def _set_value(text, rel_key, name, data):
+    lines = text.splitlines(keepends=True)
+    new_line = '"' + _escape(name) + '"=' + data
+    for (s, e, key) in _sections(lines):
+        if key != rel_key.lower():
+            continue
+        blocks = _value_blocks(lines, s, e)
+        for b in blocks:
+            if b["name"].lower() == name.lower():
+                lines[b["i"]:b["j"] + 1] = [new_line + "\n"]
+                return "".join(lines)
+        if blocks:
+            at = blocks[-1]["j"] + 1
+        else:
+            at = e
+            while at - 1 > s and lines[at - 1].strip() == "":
+                at -= 1
+        lines.insert(at, new_line + "\n")
+        return "".join(lines)
+    # key not present: append a new section (Wine would create the key too)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    lines.append("\n")
+    lines.append("[" + _escape(rel_key) + "] " + str(int(time.time())) + "\n")
+    lines.append(new_line + "\n")
+    return "".join(lines)
+
+
+def _delete_value(text, rel_key, name):
+    lines = text.splitlines(keepends=True)
+    for (s, e, key) in _sections(lines):
+        if key != rel_key.lower():
+            continue
+        for b in _value_blocks(lines, s, e):
+            if b["name"].lower() == name.lower():
+                del lines[b["i"]:b["j"] + 1]
+                return "".join(lines), True
+        return text, False
+    return text, False
+
+
+def _type_of(data):
+    d = data.strip()
+    low = d.lower()
+    if low.startswith("dword:"):
+        return "REG_DWORD"
+    if d.startswith('"'):
+        return "REG_SZ"
+    if low.startswith("str(2):"):
+        return "REG_EXPAND_SZ"
+    if low.startswith("hex(2):"):
+        return "REG_EXPAND_SZ"
+    if low.startswith("hex(4):"):
+        return "REG_DWORD_BIG_ENDIAN"
+    if low.startswith("hex(7):"):
+        return "REG_MULTI_SZ"
+    if low.startswith("hex:"):
+        return "REG_BINARY"
+    return "REG_SZ"
+
+
+def _query_data(data):
+    d = data.strip()
+    low = d.lower()
+    if low.startswith("dword:"):
+        return "0x%x" % int(d[6:], 16)
+    if d.startswith('"') and d.endswith('"') and len(d) >= 2:
+        return _unescape(d[1:-1])
+    if low.startswith("hex:"):
+        return re.sub(r"[,\s]", "", d[4:]).upper()
+    if low.startswith("hex("):
+        return re.sub(r"[,\s]", "", d[d.find(":") + 1:]).upper()
+    return d
+
+
+def _relative_key(key):
+    k = key.replace("/", "\\").strip("\\")
+    up = k.upper()
+    for hive in ("HKCU", "HKEY_CURRENT_USER"):
+        if up == hive:
+            return ""
+        if up.startswith(hive + "\\"):
+            return k[len(hive) + 1:]
+    raise StubError("unsupported registry hive in %r (stub only implements HKCU)" % key)
+
+
+def _long_key(rel_key):
+    return "HKEY_CURRENT_USER\\" + rel_key if rel_key else "HKEY_CURRENT_USER"
+
+
+# ---------------------------------------------------------------------------
+#  bottle resolution
+# ---------------------------------------------------------------------------
+
+
+def resolve_bottle(bottle, path_env):
+    if "/" in bottle:
+        raise StubError("invalid bottle name: %r" % bottle)
+    if path_env:
+        cand = path_env.split(":")
+    else:
+        cand = (os.environ.get("STUB_DEFAULT_BOTTLE_PATH") or "").split(":")
+    for d in cand:
+        if not d:
+            continue
+        p = os.path.join(d, bottle)
+        if os.path.isfile(os.path.join(p, "system.reg")):
+            return p
+    raise StubError("bottle %r not found in %r" % (bottle, path_env or os.environ.get("STUB_DEFAULT_BOTTLE_PATH", "")))
+
+
+def _logs(msg):
+    path = os.environ.get("STUB_WINE_LOG")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(msg, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _next_seq():
+    cf = os.environ.get("STUB_WINE_COUNTER")
+    if not cf:
+        return 0
+    try:
+        with open(cf, "r") as f:
+            n = int(f.read().strip() or "0")
+    except (OSError, ValueError):
+        n = 0
+    n += 1
+    with open(cf, "w") as f:
+        f.write(str(n))
+    return n
+
+
+# ---------------------------------------------------------------------------
+#  reg subcommands
+# ---------------------------------------------------------------------------
+
+
+def parse_reg_add(tokens):
+    if not tokens or tokens[0].startswith("/"):
+        raise StubError("reg add: missing key")
+    key = tokens[0]
+    name = None
+    typ = None
+    data = None
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        tl = t.lower()
+        if tl in ("/v", "-v"):
+            name = tokens[i + 1]
+            i += 2
+        elif tl in ("/t", "-t"):
+            typ = tokens[i + 1]
+            i += 2
+        elif tl in ("/d", "-d"):
+            data = tokens[i + 1]
+            i += 2
+        elif tl in ("/f", "-f"):
+            i += 1
+        elif tl in ("/ve", "-ve"):
+            name = ""
+            i += 1
+        else:
+            raise StubError("reg add: unsupported option %r" % t)
+    if name is None:
+        raise StubError("reg add: missing /v value name")
+    return key, name, typ or "REG_SZ", data if data is not None else ""
+
+
+def add_data_from_args(typ, data):
+    t = (typ or "REG_SZ").upper()
+    if t == "REG_DWORD":
+        v = int(data, 0) & 0xFFFFFFFF
+        return "dword:%08x" % v
+    if t == "REG_SZ":
+        return '"' + _escape(data) + '"'
+    if t == "REG_EXPAND_SZ":
+        return 'str(2):"' + _escape(data) + '"'
+    if t == "REG_BINARY":
+        hx = re.sub(r"[,\s]", "", data)
+        return "hex:" + ",".join(hx[i:i + 2].lower() for i in range(0, len(hx), 2))
+    raise StubError("reg add: unsupported type %r" % typ)
+
+
+def reg_add(tokens, user_reg, drop_value):
+    key, name, typ, data = parse_reg_add(tokens)
+    rel = _relative_key(key)
+    if drop_value and name.lower() == drop_value.lower():
+        return "drop %s (simulated silent write failure)" % name
+    text = _read(user_reg)
+    text = _set_value(text, rel, name, add_data_from_args(typ, data))
+    _write(user_reg, text)
+    return "add %s\\%s" % (rel, name)
+
+
+def reg_delete(tokens, user_reg):
+    if not tokens or tokens[0].startswith("/"):
+        raise StubError("reg delete: missing key")
+    key = tokens[0]
+    name = None
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        tl = t.lower()
+        if tl in ("/v", "-v"):
+            name = tokens[i + 1]
+            i += 2
+        elif tl in ("/f", "-f"):
+            i += 1
+        elif tl in ("/va", "-va"):
+            raise StubError("reg delete /va is not supported by the stub")
+        else:
+            raise StubError("reg delete: unsupported option %r" % t)
+    if name is None:
+        raise StubError("reg delete: missing /v value name")
+    rel = _relative_key(key)
+    text = _read(user_reg)
+    new_text, ok = _delete_value(text, rel, name)
+    if not ok:
+        raise StubError("reg delete: value %r not found under %r" % (name, key))
+    _write(user_reg, new_text)
+    return "delete %s\\%s" % (rel, name)
+
+
+def _parse_import_entries(path):
+    try:
+        text = _read(path)
+    except OSError as e:
+        raise StubError("reg import: cannot read %s: %s" % (path, e))
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    lines = text.splitlines(keepends=True)
+    section = None
+    entries = []
+    i = 0
+    while i < len(lines):
+        raw = lines[i].rstrip("\r\n")
+        if raw.startswith("[") and "]" in raw:
+            content = _unescape(raw[1:raw.rfind("]")])
+            up = content.upper()
+            section = None
+            for hive in ("HKEY_CURRENT_USER", "HKCU"):
+                if up == hive:
+                    section = ""
+                    break
+                if up.startswith(hive + "\\"):
+                    section = content[len(hive) + 1:]
+                    break
+            if section is None:
+                raise StubError("reg import: unsupported hive in [%s]" % content)
+            i += 1
+            continue
+        if section is not None and raw.startswith('"'):
+            m = re.match(r'^"((?:[^"\\]|\\.)*)"=(.*)$', raw)
+            if m:
+                name = _unescape(m.group(1))
+                data = m.group(2)
+                j = i
+                while data.endswith("\\") and j + 1 < len(lines):
+                    data = data[:-1] + lines[j + 1].rstrip("\r\n").lstrip()
+                    j += 1
+                entries.append((section, name, data))
+                i = j + 1
+                continue
+        i += 1
+    return entries
+
+
+def reg_import(tokens, user_reg):
+    if not tokens:
+        raise StubError("reg import: missing file")
+    entries = _parse_import_entries(tokens[0])
+    if not entries:
+        raise StubError("reg import: no values found in %s" % tokens[0])
+    text = _read(user_reg)
+    for rel, name, data in entries:
+        text = _set_value(text, rel, name, data)
+    _write(user_reg, text)
+    return "import %d values from %s" % (len(entries), tokens[0])
+
+
+def reg_query(tokens, user_reg):
+    if not tokens or tokens[0].startswith("/"):
+        raise StubError("reg query: missing key")
+    key = tokens[0]
+    name = None
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        tl = t.lower()
+        if tl in ("/v", "-v"):
+            name = tokens[i + 1]
+            i += 2
+        else:
+            raise StubError("reg query: unsupported option %r" % t)
+    rel = _relative_key(key)
+    lines = _read(user_reg).splitlines(keepends=True)
+    sec = None
+    for (s, e, k) in _sections(lines):
+        if k == rel.lower():
+            sec = (s, e)
+            break
+    if sec is None:
+        raise StubError("reg query: key not found: %s" % key)
+    blocks = _value_blocks(lines, sec[0], sec[1])
+    if name is not None:
+        for b in blocks:
+            if b["name"].lower() == name.lower():
+                typ = _type_of(b["data"])
+                print()
+                print(_long_key(rel))
+                print("    %s    %s    %s" % (b["name"], typ, _query_data(b["data"])))
+                return
+        raise StubError("reg query: value not found: %s" % name)
+    print()
+    print(_long_key(rel))
+    for b in blocks:
+        print("    %s    %s    %s" % (b["name"], _type_of(b["data"]), _query_data(b["data"])))
+
+
+def cmd_echo(tokens, bdir, seq):
+    joined = " ".join(tokens).lower()
+    if "%wineprefix%" in joined:
+        fake = os.environ.get("STUB_WINE_FAKE_PREFIX")
+        at = os.environ.get("STUB_WINE_FAKE_PREFIX_AT")
+        if fake and (not at or at == str(seq)):
+            print(fake)
+        else:
+            print(os.path.realpath(bdir))
+        return
+    raise StubError("cmd stub only implements: cmd /c echo %%WINEPREFIX%%")
+
+
+def main():
+    args = sys.argv[1:]
+    seq = _next_seq()
+    entry = {
+        "seq": seq,
+        "argv": args,
+        "cx_bottle_path": os.environ.get("CX_BOTTLE_PATH"),
+        "cx_bottle": os.environ.get("CX_BOTTLE"),
+        "wineprefix_env": os.environ.get("WINEPREFIX"),
+        "cwd": os.getcwd(),
+    }
+    bottle = None
+    rest = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--bottle":
+            bottle = args[i + 1]
+            i += 2
+        elif a == "--no-update":
+            i += 1
+        elif a == "--scope":
+            i += 2
+        elif a.startswith("--"):
+            entry["rc"] = 2
+            entry["error"] = "unknown option %s" % a
+            _logs(entry)
+            print("stub-wine: unknown option %s" % a, file=sys.stderr)
+            return 2
+        else:
+            rest = args[i:]
+            break
+    entry["bottle"] = bottle
+    entry["rest"] = rest
+    try:
+        if bottle is None:
+            raise StubError("no --bottle given")
+        bdir = resolve_bottle(bottle, os.environ.get("CX_BOTTLE_PATH"))
+        entry["bottle_dir"] = bdir
+        user_reg = os.path.join(bdir, "user.reg")
+        fail_at = os.environ.get("STUB_WINE_FAIL_AT", "")
+        fail_set = set()
+        for part in fail_at.split(","):
+            part = part.strip()
+            if part:
+                fail_set.add(int(part))
+        if seq in fail_set:
+            raise InjectedFailure("injected wine failure at invocation %d (STUB_WINE_FAIL_AT)" % seq)
+        if not rest:
+            raise StubError("no command given")
+        if rest[0].lower() in ("cmd", "cmd.exe"):
+            entry["action"] = "cmd probe"
+            cmd_echo(rest[1:], bdir, seq)
+            entry["rc"] = 0
+        elif rest[0].lower() == "reg":
+            if len(rest) < 2:
+                raise StubError("reg: missing subcommand")
+            sub = rest[1].lower()
+            toks = rest[2:]
+            if sub == "add":
+                entry["action"] = reg_add(toks, user_reg, os.environ.get("STUB_WINE_DROP_VALUE"))
+            elif sub == "delete":
+                entry["action"] = reg_delete(toks, user_reg)
+            elif sub == "import":
+                entry["action"] = reg_import(toks, user_reg)
+            elif sub == "query":
+                entry["action"] = "query"
+                reg_query(toks, user_reg)
+            else:
+                raise StubError("reg: unsupported subcommand %r" % sub)
+            entry["rc"] = 0
+        else:
+            raise StubError("unsupported command: %r" % rest[0])
+        _logs(entry)
+        return 0
+    except StubError as e:
+        entry["rc"] = 1
+        entry["error"] = str(e)
+        if "bottle_dir" in entry:
+            entry.setdefault("bottle_dir", "")
+        _logs(entry)
+        print("stub-wine: %s" % e, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
